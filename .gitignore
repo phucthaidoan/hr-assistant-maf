@@ -30,5 +30,7 @@ deployment/local/.env
 .DS_Store
 Thumbs.db
 
-# Leftover throwaway tooling (see README — regenerate via a one-off script if ever needed again)
-/tools/
+# deploy.sh's temp publish/zip artifacts — self-cleaned on a successful run, ignored here as a
+# safety net in case a run fails partway through.
+deployment/azure/.publish/
+deployment/azure/.publish.zip
