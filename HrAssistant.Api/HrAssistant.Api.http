@@ -1,0 +1,21 @@
+@HrAssistant.Api_HostAddress = https://localhost:7114
+
+### Grounded question (should be answered from the sample HR policy docs, once ingested)
+POST {{HrAssistant.Api_HostAddress}}/api/ask
+Content-Type: application/json
+
+{
+  "question": "How much PTO do I accrue per month?",
+  "userId": "demo-user",
+  "department": "HR"
+}
+
+### Out-of-scope question (should return the grounding fallback)
+POST {{HrAssistant.Api_HostAddress}}/api/ask
+Content-Type: application/json
+
+{
+  "question": "What is the dress code on Mars?",
+  "userId": "demo-user",
+  "department": "HR"
+}

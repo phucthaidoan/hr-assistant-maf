@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="HrAssistant.Api.Tests/HrAssistant.Api.Tests.csproj" />
+  <Project Path="HrAssistant.Api/HrAssistant.Api.csproj" />
+  <Project Path="HrAssistant.Ingestion/HrAssistant.Ingestion.csproj" />
+</Solution>
