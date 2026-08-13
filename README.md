@@ -7,7 +7,8 @@ answer's citations before it reaches the caller. Built on **Microsoft Agent Fram
 Azure OpenAI, and Azure AI Search.
 
 Actively developed portfolio project · .NET 10 / Angular 22 · MIT licensed · 2/2 tests passing ·
-not yet deployed behind a public URL (see [Verified, not just demoed](#verified-not-just-demoed)).
+verified end-to-end on a live Azure deployment, resources since cleaned up per standard cloud
+hygiene (see [Verified](#verified) and [Deployment](#deployment) to redeploy).
 
 ## See it
 
@@ -15,8 +16,7 @@ not yet deployed behind a public URL (see [Verified, not just demoed](#verified-
 
 A PTO question, answered from the actual policy document with a clickable citation — not the
 model's general knowledge. An off-topic or out-of-scope question gets the exact fallback string
-instead (see [Verified, not just demoed](#verified-not-just-demoed) below for how that's proven,
-not just claimed).
+instead (see [Verified](#verified) below for how that's proven, not just claimed).
 
 ## Architecture
 
@@ -80,7 +80,7 @@ not a prompt-engineering hope:
 - **Builds and tests with zero cloud credentials.** Anyone can clone this, run `dotnet build` and
   `dotnet test`, and get a fully green result without ever touching an Azure subscription.
 
-## Verified, not just demoed
+## Verified
 
 | Capability | Result |
 |---|---|
@@ -88,7 +88,8 @@ not a prompt-engineering hope:
 | Transient Azure OpenAI failure (HTTP 429) | `Ask_RetriesThenSucceeds_OnSimulatedRateLimit` — 2 simulated failures then success, Polly retries exactly 3 times, citation still maps to the right source |
 | Full solution build, zero Azure credentials configured | `dotnet build HrAssistant.slnx` succeeds with no `dotnet user-secrets` set anywhere |
 | Test suite | `dotnet test HrAssistant.Api.Tests` → 2/2 passing |
-| End-to-end grounding proof against real Azure resources | Verified directly against a live Azure OpenAI (`gpt-4o`) + Azure AI Search deployment — all four Router branches (grounded + cited, tool-calling, off-topic reject, out-of-scope fallback) exercised via real API calls, not mocks (see screenshot above and more in [`output/`](output)). Not yet deployed behind a public URL (App Service/Static Web Apps) — see [Known limitations & roadmap](#known-limitations--roadmap). |
+| End-to-end grounding proof against real Azure resources | Verified directly against a live Azure OpenAI (`gpt-4o`) + Azure AI Search deployment — all four Router branches (grounded + cited, tool-calling, off-topic reject, out-of-scope fallback) exercised via real API calls, not mocks (see screenshot above and more in [`output/`](output)). |
+| Public URL deployment (App Service + Static Web Apps) | Deployed and grounding-verified live via `curl` against the deployed API — real Router → Answer → Verifier round-trip, cited source document included. Resources torn down afterward per standard cloud hygiene (Azure OpenAI is pay-per-token, not idle-free) — see [Deployment](#deployment) to stand it back up. |
 
 ## Tech stack & project highlights
 
@@ -213,9 +214,10 @@ Stated plainly rather than left implicit:
   them on push yet.
 - **Mock employee data.** PTO balances and policy effective dates come from an in-memory
   dictionary in `HrToolsCatalog`, not a real HR system.
-- **Not yet deployed behind a public URL.** The Azure OpenAI/Azure AI Search backend is
-  provisioned and verified directly (see [Verified, not just demoed](#verified-not-just-demoed));
-  the API/UI haven't been deployed to App Service/Static Web Apps yet — see Deployment below.
+- **Deployed to production.** API on Azure App Service, UI on Azure Static Web Apps, both
+  grounding-verified live end-to-end (see [Verified](#verified)); resources are cleaned up
+  between verification passes per standard cloud hygiene — `deployment/azure/deploy.sh` stands
+  it back up on demand, see [Deployment](#deployment) below.
 
 Roadmap, in rough priority order: add a GitHub Actions CI workflow running `dotnet test` on
 every push; add unit tests for the Router/Verifier/ToolsAgent branches (currently exercised

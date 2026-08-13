@@ -34,12 +34,21 @@ set +a
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-hr-assistant}"
 LOCATION="${LOCATION:-swedencentral}"
 SWA_LOCATION="${SWA_LOCATION:-eastus2}"
-SUFFIX="${SUFFIX:-$(date +%s | tail -c 6)}"
 
-PLAN_NAME="${PLAN_NAME:-hr-assistant-plan-$SUFFIX}"
+# Reuse an existing Plan/Web App/Static Web App already in this resource group, if one exists,
+# instead of minting a fresh SUFFIX-named trio every run. Mirrors the same reuse lookup
+# provision.sh does for the OpenAI account / Search service, for the same reason: a bare
+# timestamp SUFFIX is different on every invocation, so re-running this script without it would
+# silently orphan a whole Plan+WebApp+SWA set instead of updating the one already deployed.
+EXISTING_WEBAPP="$(az webapp list --resource-group "$RESOURCE_GROUP" --query "[?starts_with(name, 'hr-assistant-api-')] | [0].name" -o tsv 2>/dev/null || true)"
+EXISTING_PLAN="$(az appservice plan list --resource-group "$RESOURCE_GROUP" --query "[?starts_with(name, 'hr-assistant-plan-')] | [0].name" -o tsv 2>/dev/null || true)"
+EXISTING_SWA="$(az staticwebapp list --resource-group "$RESOURCE_GROUP" --query "[?starts_with(name, 'hr-assistant-ui-')] | [0].name" -o tsv 2>/dev/null || true)"
+
+SUFFIX="${SUFFIX:-$(date +%s | tail -c 6)}"    # short random-ish suffix, only used for genuinely new resources
+PLAN_NAME="${PLAN_NAME:-${EXISTING_PLAN:-hr-assistant-plan-$SUFFIX}}"
 PLAN_SKU="${PLAN_SKU:-F1}"
-WEBAPP_NAME="${WEBAPP_NAME:-hr-assistant-api-$SUFFIX}"
-SWA_NAME="${SWA_NAME:-hr-assistant-ui-$SUFFIX}"
+WEBAPP_NAME="${WEBAPP_NAME:-${EXISTING_WEBAPP:-hr-assistant-api-$SUFFIX}}"
+SWA_NAME="${SWA_NAME:-${EXISTING_SWA:-hr-assistant-ui-$SUFFIX}}"
 
 API_DIR="$REPO_ROOT/HrAssistant.Api"
 UI_DIR="$REPO_ROOT/hr-assistant-ui"
