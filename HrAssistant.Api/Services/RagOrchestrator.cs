@@ -4,6 +4,7 @@ using Azure;
 using HrAssistant.Api.Agents;
 using HrAssistant.Api.Models;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
 using Polly;
@@ -12,15 +13,16 @@ using Polly.Retry;
 namespace HrAssistant.Api.Services;
 
 /// <summary>
-/// Orchestrates a small set of MAF agents (see HrAgentSet) per question:
-///   Router classifies the question, then:
-///     OFF_TOPIC       → the grounding fallback, no further agent calls at all.
-///     EMPLOYEE_DATA    → ToolsAgent answers via function calling (PTO balance, policy dates).
-///     POLICY (default) → the existing grounded RAG pipeline: embed → vector-search →
-///                         (empty retrieval → fallback, no agent call) → Answer agent
+/// Orchestrates a small set of MAF agents (see HrAgentSet) per question using a compiled
+/// <see cref="Workflow"/> built with <see cref="WorkflowBuilder"/> (<c>Microsoft.Agents.AI.Workflows</c>):
+///   Router classifies the question (<c>AddSwitch</c>), then:
+///     OFF_TOPIC        → OffTopicFallback executor (grounding fallback, no further agent calls).
+///     EMPLOYEE_DATA    → ToolsAgent executor (function calling for PTO balance, policy dates).
+///     POLICY (default) → RetrieveChunks → conditional <c>AddEdge</c> gate:
+///                         (empty retrieval → EmptyChunksFallback, no agent call) → Answer executor
 ///                         (structured JSON, citations scoped to chunks actually used) →
-///                         Verifier agent re-checks the citations before the answer reaches the
-///                         caller, downgrading to the fallback if it doesn't hold up.
+///                         conditional <c>AddEdge</c> gate → Verifier executor (re-checks citations,
+///                         downgrading to fallback on rejection) → SaveSession executor.
 ///
 /// A ConversationId establishes a threaded MAF AgentSession on the POLICY branch only: a
 /// follow-up question in the same conversation skips re-classification (an isolated follow-up
@@ -72,6 +74,7 @@ public sealed class RagOrchestrator : IRagOrchestrator
     private readonly IConversationStore _conversationStore;
     private readonly ILogger<RagOrchestrator> _logger;
     private readonly AsyncRetryPolicy<AgentResponse> _retryPolicy;
+    private readonly Workflow _workflow;
 
     public RagOrchestrator(
         ISearchService searchService,
@@ -101,6 +104,8 @@ public sealed class RagOrchestrator : IRagOrchestrator
                         "Azure OpenAI chat call failed on attempt {Attempt}; retrying in {Delay}",
                         attempt,
                         delay));
+
+        _workflow = BuildWorkflow();
     }
 
     public async Task<AskResult> AskAsync(
@@ -113,54 +118,104 @@ public sealed class RagOrchestrator : IRagOrchestrator
         ArgumentException.ThrowIfNullOrWhiteSpace(question);
 
         var conversation = string.IsNullOrWhiteSpace(conversationId) ? null : _conversationStore.Get(conversationId);
+        var input = new AskInput(question, userId, department, conversationId, conversation);
 
-        var classification = conversation is not null
-            ? "POLICY" // already an established policy conversation — see class doc-comment
-            : await ClassifyAsync(question, cancellationToken);
-
-        if (classification == "OFF_TOPIC")
+        await using Run run = await InProcessExecution.RunAsync(_workflow, input, cancellationToken: cancellationToken);
+        var outputEvent = run.NewEvents.OfType<WorkflowOutputEvent>().LastOrDefault();
+        if (outputEvent is not null && outputEvent.Is<AskResult>(out var result))
         {
-            _logger.LogInformation(
-                "Router classified question as OFF_TOPIC for UserId={UserId} Department={Department}; returning grounding fallback with no further agent calls",
-                userId,
-                department);
-            return new AskResult(GroundingFallbackMessage, Array.Empty<SourceCitation>());
+            return result;
         }
 
-        if (classification == "EMPLOYEE_DATA")
-        {
-            var toolAnswer = await AnswerWithToolsAsync(question, userId, cancellationToken);
-            return new AskResult(toolAnswer, Array.Empty<SourceCitation>());
-        }
-
-        return await AnswerPolicyQuestionAsync(question, userId, department, conversationId, conversation, cancellationToken);
+        throw new InvalidOperationException("Workflow completed without producing an AskResult output.");
     }
 
-    private async Task<AskResult> AnswerPolicyQuestionAsync(
-        string question,
-        string userId,
-        string department,
-        string? conversationId,
-        ConversationState? conversation,
-        CancellationToken cancellationToken)
+    private Workflow BuildWorkflow()
     {
-        var searchText = conversation is not null ? $"{conversation.LastQuestion} {question}" : question;
+        var router = ((Func<AskInput, CancellationToken, ValueTask<RoutedAsk>>)RouteAsync)
+            .BindAsExecutor("Router");
+        var offTopicFallback = ((Func<RoutedAsk, AskResult>)HandleOffTopic)
+            .BindAsExecutor("OffTopicFallback");
+        var toolsAgent = ((Func<RoutedAsk, CancellationToken, ValueTask<AskResult>>)HandleToolsAsync)
+            .BindAsExecutor("ToolsAgent");
+        var retrieveChunks = ((Func<RoutedAsk, CancellationToken, ValueTask<RetrievedContext>>)RetrieveChunksAsync)
+            .BindAsExecutor("RetrieveChunks");
+        var emptyChunksFallback = ((Func<RetrievedContext, AskResult>)HandleEmptyChunks)
+            .BindAsExecutor("EmptyChunksFallback");
+        var answer = ((Func<RetrievedContext, CancellationToken, ValueTask<AnswerDraft>>)AnswerAsync)
+            .BindAsExecutor("Answer");
+        var verifier = ((Func<AnswerDraft, CancellationToken, ValueTask<AnswerDraft>>)VerifyDraftAsync)
+            .BindAsExecutor("Verifier");
+        var saveSession = ((Func<AnswerDraft, CancellationToken, ValueTask<AskResult>>)SaveSessionAsync)
+            .BindAsExecutor("SaveSession");
+
+        return new WorkflowBuilder(router)
+            .AddSwitch(router, sw => sw
+                .AddCase<RoutedAsk>(r => r?.Branch == "OFF_TOPIC", [offTopicFallback])
+                .AddCase<RoutedAsk>(r => r?.Branch == "EMPLOYEE_DATA", [toolsAgent])
+                .WithDefault([retrieveChunks]))
+            .AddEdge<RetrievedContext>(retrieveChunks, emptyChunksFallback, ctx => ctx is not null && ctx.Chunks.Count == 0)
+            .AddEdge<RetrievedContext>(retrieveChunks, answer, ctx => ctx is not null && ctx.Chunks.Count > 0)
+            .AddEdge<AnswerDraft>(answer, saveSession, draft => draft is not null && draft.Result.Answer == GroundingFallbackMessage)
+            .AddEdge<AnswerDraft>(answer, verifier, draft => draft is not null && draft.Result.Answer != GroundingFallbackMessage)
+            .AddEdge(verifier, saveSession)
+            .WithOutputFrom(offTopicFallback, toolsAgent, emptyChunksFallback, saveSession)
+            .Build();
+    }
+
+    private async ValueTask<RoutedAsk> RouteAsync(AskInput input, CancellationToken cancellationToken)
+    {
+        var branch = input.ExistingConversation is not null
+            ? "POLICY" // already an established policy conversation — see class doc-comment
+            : await ClassifyAsync(input.Question, cancellationToken);
+
+        return new RoutedAsk(input, branch);
+    }
+
+    private AskResult HandleOffTopic(RoutedAsk routed)
+    {
+        _logger.LogInformation(
+            "Router classified question as OFF_TOPIC for UserId={UserId} Department={Department}; returning grounding fallback with no further agent calls",
+            routed.Input.UserId,
+            routed.Input.Department);
+
+        return new AskResult(GroundingFallbackMessage, Array.Empty<SourceCitation>());
+    }
+
+    private async ValueTask<AskResult> HandleToolsAsync(RoutedAsk routed, CancellationToken cancellationToken)
+    {
+        var toolAnswer = await AnswerWithToolsAsync(routed.Input.Question, routed.Input.UserId, cancellationToken);
+        return new AskResult(toolAnswer, Array.Empty<SourceCitation>());
+    }
+
+    private async ValueTask<RetrievedContext> RetrieveChunksAsync(RoutedAsk routed, CancellationToken cancellationToken)
+    {
+        var searchText = routed.Input.ExistingConversation is not null
+            ? $"{routed.Input.ExistingConversation.LastQuestion} {routed.Input.Question}"
+            : routed.Input.Question;
+
         var questionEmbedding = await _embeddingService.GenerateEmbeddingAsync(searchText, cancellationToken);
         var chunks = await _searchService.SearchAsync(questionEmbedding, TopK, cancellationToken);
 
-        if (chunks.Count == 0)
-        {
-            _logger.LogInformation(
-                "No relevant HR policy chunks found for UserId={UserId} Department={Department}; returning grounding fallback",
-                userId,
-                department);
-            return new AskResult(GroundingFallbackMessage, Array.Empty<SourceCitation>());
-        }
+        return new RetrievedContext(routed.Input, chunks);
+    }
 
-        var promptText = $"Context:\n{BuildContext(chunks)}\n\nQuestion: {question}";
+    private AskResult HandleEmptyChunks(RetrievedContext ctx)
+    {
+        _logger.LogInformation(
+            "No relevant HR policy chunks found for UserId={UserId} Department={Department}; returning grounding fallback",
+            ctx.Input.UserId,
+            ctx.Input.Department);
 
-        var session = conversation is not null
-            ? await _agents.Answer.DeserializeSessionAsync(conversation.Session, null, cancellationToken)
+        return new AskResult(GroundingFallbackMessage, Array.Empty<SourceCitation>());
+    }
+
+    private async ValueTask<AnswerDraft> AnswerAsync(RetrievedContext ctx, CancellationToken cancellationToken)
+    {
+        var promptText = $"Context:\n{BuildContext(ctx.Chunks)}\n\nQuestion: {ctx.Input.Question}";
+
+        var session = ctx.Input.ExistingConversation is not null
+            ? await _agents.Answer.DeserializeSessionAsync(ctx.Input.ExistingConversation.Session, null, cancellationToken)
             : await _agents.Answer.CreateSessionAsync(cancellationToken);
 
         var runOptions = new ChatClientAgentRunOptions(new ChatOptions
@@ -168,8 +223,8 @@ public sealed class RagOrchestrator : IRagOrchestrator
             ResponseFormat = AnswerResponseFormat,
             AdditionalProperties = new AdditionalPropertiesDictionary
             {
-                ["userId"] = userId,
-                ["department"] = department
+                ["userId"] = ctx.Input.UserId,
+                ["department"] = ctx.Input.Department
             }
         });
 
@@ -177,26 +232,39 @@ public sealed class RagOrchestrator : IRagOrchestrator
             ct => _agents.Answer.RunAsync(promptText, session, runOptions, ct),
             cancellationToken);
 
-        var result = ParseResult(response, chunks);
+        var result = ParseResult(response, ctx.Chunks);
+        return new AnswerDraft(ctx.Input, ctx.Chunks, session, result);
+    }
 
-        if (result.Answer != GroundingFallbackMessage)
+    private async ValueTask<AnswerDraft> VerifyDraftAsync(AnswerDraft draft, CancellationToken cancellationToken)
+    {
+        var verified = await VerifyAsync(
+            draft.Input.Question,
+            draft.Result.Answer,
+            draft.Chunks,
+            draft.Result.Sources,
+            cancellationToken);
+
+        if (!verified)
         {
-            var verified = await VerifyAsync(question, result.Answer, chunks, result.Sources, cancellationToken);
-            if (!verified)
-            {
-                _logger.LogWarning(
-                    "Verifier agent rejected the Answer agent's citations for UserId={UserId} Department={Department}; downgrading to grounding fallback",
-                    userId,
-                    department);
-                result = new AskResult(GroundingFallbackMessage, Array.Empty<SourceCitation>());
-            }
+            _logger.LogWarning(
+                "Verifier agent rejected the Answer agent's citations for UserId={UserId} Department={Department}; downgrading to grounding fallback",
+                draft.Input.UserId,
+                draft.Input.Department);
+
+            return draft with { Result = new AskResult(GroundingFallbackMessage, Array.Empty<SourceCitation>()) };
         }
 
-        var newConversationId = conversationId ?? Guid.NewGuid().ToString("n");
-        var serializedSession = await _agents.Answer.SerializeSessionAsync(session, null, cancellationToken);
-        _conversationStore.Save(newConversationId, new ConversationState(serializedSession, question));
+        return draft;
+    }
 
-        return result with { ConversationId = newConversationId };
+    private async ValueTask<AskResult> SaveSessionAsync(AnswerDraft draft, CancellationToken cancellationToken)
+    {
+        var newConversationId = draft.Input.ConversationId ?? Guid.NewGuid().ToString("n");
+        var serializedSession = await _agents.Answer.SerializeSessionAsync(draft.Session, null, cancellationToken);
+        _conversationStore.Save(newConversationId, new ConversationState(serializedSession, draft.Input.Question));
+
+        return draft.Result with { ConversationId = newConversationId };
     }
 
     private async Task<string> ClassifyAsync(string question, CancellationToken cancellationToken)
@@ -299,4 +367,25 @@ public sealed class RagOrchestrator : IRagOrchestrator
 
     internal sealed record VerifierResponse(
         [property: JsonPropertyName("verified")] bool Verified);
+
+    private sealed record AskInput(
+        string Question,
+        string UserId,
+        string Department,
+        string? ConversationId,
+        ConversationState? ExistingConversation);
+
+    private sealed record RoutedAsk(
+        AskInput Input,
+        string Branch);
+
+    private sealed record RetrievedContext(
+        AskInput Input,
+        IReadOnlyList<SearchChunk> Chunks);
+
+    private sealed record AnswerDraft(
+        AskInput Input,
+        IReadOnlyList<SearchChunk> Chunks,
+        AgentSession Session,
+        AskResult Result);
 }

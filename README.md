@@ -6,7 +6,7 @@ be rejected outright, and — for policy questions — a Verifier agent independ
 answer's citations before it reaches the caller. Built on **Microsoft Agent Framework (MAF)**,
 Azure OpenAI, and Azure AI Search.
 
-Actively developed portfolio project · .NET 10 / Angular 22 · MIT licensed · 2/2 tests passing ·
+Actively developed portfolio project · .NET 10 / Angular 22 · MIT licensed · 7/7 tests passing ·
 verified end-to-end on a live Azure deployment, resources since cleaned up per standard cloud
 hygiene (see [Verified](#verified) and [Deployment](#deployment) to redeploy).
 
@@ -87,7 +87,7 @@ not a prompt-engineering hope:
 | Grounding fallback under empty retrieval | `Ask_ReturnsFallback_WhenNoRelevantChunksFound` — asserts the exact fallback string is returned and the Answer agent is **never** called |
 | Transient Azure OpenAI failure (HTTP 429) | `Ask_RetriesThenSucceeds_OnSimulatedRateLimit` — 2 simulated failures then success, Polly retries exactly 3 times, citation still maps to the right source |
 | Full solution build, zero Azure credentials configured | `dotnet build HrAssistant.slnx` succeeds with no `dotnet user-secrets` set anywhere |
-| Test suite | `dotnet test HrAssistant.Api.Tests` → 2/2 passing |
+| Test suite | `dotnet test HrAssistant.Api.Tests` → 7/7 passing |
 | End-to-end grounding proof against real Azure resources | Verified directly against a live Azure OpenAI (`gpt-4o`) + Azure AI Search deployment — all four Router branches (grounded + cited, tool-calling, off-topic reject, out-of-scope fallback) exercised via real API calls, not mocks (see screenshot above and more in [`output/`](output)). |
 | Public URL deployment (App Service + Static Web Apps) | Deployed and grounding-verified live via `curl` against the deployed API — real Router → Answer → Verifier round-trip, cited source document included. Resources torn down afterward per standard cloud hygiene (Azure OpenAI is pay-per-token, not idle-free) — see [Deployment](#deployment) to stand it back up. |
 
@@ -95,7 +95,7 @@ not a prompt-engineering hope:
 
 | Layer | Technology | Why |
 |---|---|---|
-| Agent orchestration | Microsoft Agent Framework (`Microsoft.Agents.AI` 1.17) | `AIAgent`/`ChatClientAgent`, `AgentSession`, and `AIFunctionFactory` map directly onto the Router/Answer/Verifier/ToolsAgent shape this app needs |
+| Agent orchestration | Microsoft Agent Framework (`Microsoft.Agents.AI` + `Microsoft.Agents.AI.Workflows` 1.17) | `WorkflowBuilder` (`AddSwitch`, conditional `AddEdge` gates, `InProcessExecution.RunAsync`) wires `ChatClientAgent`, `AgentSession`, and `AIFunctionFactory` across the Router/Answer/Verifier/ToolsAgent graph |
 | Chat + embeddings | Azure OpenAI (`gpt-4o`, `text-embedding-3-small`) | Structured JSON-schema output for the Answer/Verifier agents; one resource backs both chat and embeddings |
 | Vector search | Azure AI Search (HNSW, cosine similarity) | Managed vector index with a Free/F1 tier that's genuinely free for a demo-scale corpus |
 | API | ASP.NET Core 10 | Minimal-hosting Web API, single `POST /api/ask` endpoint, DI-friendly agent wiring |
@@ -220,11 +220,10 @@ Stated plainly rather than left implicit:
   it back up on demand, see [Deployment](#deployment) below.
 
 Roadmap, in rough priority order: add a GitHub Actions CI workflow running `dotnet test` on
-every push; add unit tests for the Router/Verifier/ToolsAgent branches (currently exercised
-manually, not under automated test); add basic API-key auth before treating this as anything
-beyond a portfolio demo. Longer-term: audio/image/video/URL input, and adopting real
-graph-based multi-agent orchestration via `Microsoft.Agents.AI.Workflows` once its release
-maturity catches up to the core package.
+every push; add basic API-key auth before treating this as anything beyond a portfolio demo;
+longer-term: audio/image/video/URL input. (The orchestration layer now runs on a
+`Microsoft.Agents.AI.Workflows` `WorkflowBuilder` graph, and all Router/Verifier/ToolsAgent/telemetry
+branches are covered by unit tests.)
 
 ## Deployment
 
