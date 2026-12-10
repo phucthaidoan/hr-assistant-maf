@@ -5,6 +5,7 @@ using HrAssistant.Api.Services;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Moq;
 
 namespace HrAssistant.Api.Tests;
@@ -82,6 +83,211 @@ public class RagOrchestratorTests
         mockAnswerChatClient.Verify(
             c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()),
             Times.Exactly(3)); // 2 failures + 1 success, proves the Polly policy retried
+    }
+
+    [Fact]
+    public async Task Ask_ShortCircuitsToFallback_WhenRouterClassifiesOffTopic()
+    {
+        var mockSearch = new Mock<ISearchService>();
+        var mockEmbedding = new Mock<IEmbeddingService>();
+        var mockAnswer = new Mock<IChatClient>();
+        var mockTools = new Mock<IChatClient>();
+        var mockVerifier = new Mock<IChatClient>();
+
+        var agents = new HrAgentSet(
+            Router: StubTextAgent("OFF_TOPIC"),
+            Answer: mockAnswer.Object.AsAIAgent(instructions: RagOrchestrator.AgentInstructions),
+            Verifier: mockVerifier.Object.AsAIAgent(),
+            ToolsAgent: mockTools.Object.AsAIAgent());
+
+        var orchestrator = new RagOrchestrator(
+            mockSearch.Object,
+            mockEmbedding.Object,
+            agents,
+            new InMemoryConversationStore(new MemoryCache(new MemoryCacheOptions())));
+
+        var result = await orchestrator.AskAsync("Who won the World Cup?", "u1", "HR");
+
+        result.Answer.Should().Be("I don't have that in the HR policy documents.");
+        result.Sources.Should().BeEmpty();
+        result.ConversationId.Should().BeNull();
+        mockEmbedding.Verify(e => e.GenerateEmbeddingAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        mockSearch.Verify(s => s.SearchAsync(It.IsAny<float[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        mockAnswer.Verify(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()), Times.Never);
+        mockTools.Verify(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()), Times.Never);
+        mockVerifier.Verify(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Ask_RoutesToToolsAgent_WhenRouterClassifiesEmployeeData()
+    {
+        var mockSearch = new Mock<ISearchService>();
+        var mockEmbedding = new Mock<IEmbeddingService>();
+        var mockAnswer = new Mock<IChatClient>();
+        var mockTools = new Mock<IChatClient>();
+        mockTools
+            .Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, "You have 12 PTO days remaining.")));
+
+        var agents = new HrAgentSet(
+            Router: StubTextAgent("EMPLOYEE_DATA"),
+            Answer: mockAnswer.Object.AsAIAgent(instructions: RagOrchestrator.AgentInstructions),
+            Verifier: StubTextAgent("""{"verified":true}"""),
+            ToolsAgent: mockTools.Object.AsAIAgent());
+
+        var orchestrator = new RagOrchestrator(
+            mockSearch.Object,
+            mockEmbedding.Object,
+            agents,
+            new InMemoryConversationStore(new MemoryCache(new MemoryCacheOptions())));
+
+        var result = await orchestrator.AskAsync("How many PTO days do I have?", "emp-42", "Engineering");
+
+        result.Answer.Should().Be("You have 12 PTO days remaining.");
+        result.Sources.Should().BeEmpty();
+        result.ConversationId.Should().BeNull();
+        mockTools.Verify(
+            c => c.GetResponseAsync(
+                It.Is<IEnumerable<ChatMessage>>(msgs => msgs.Any(m => m.Text != null && m.Text.Contains("Employee userId: emp-42"))),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        mockSearch.Verify(s => s.SearchAsync(It.IsAny<float[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        mockAnswer.Verify(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task Ask_DowngradesToFallback_WhenVerifierRejectsAnswer()
+    {
+        var mockSearch = new Mock<ISearchService>();
+        mockSearch
+            .Setup(s => s.SearchAsync(It.IsAny<float[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new SearchChunk("1", "PTO accrues at 1.25 days per month.", "pto-policy.docx", "Accrual") });
+
+        var mockEmbedding = new Mock<IEmbeddingService>();
+        mockEmbedding
+            .Setup(e => e.GenerateEmbeddingAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([0.1f, 0.2f, 0.3f]);
+
+        var mockAnswer = new Mock<IChatClient>();
+        mockAnswer
+            .Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"answer":"Unsupported claim","usedChunkIndices":[0]}""")));
+
+        var agents = new HrAgentSet(
+            Router: StubTextAgent("POLICY"),
+            Answer: mockAnswer.Object.AsAIAgent(instructions: RagOrchestrator.AgentInstructions),
+            Verifier: StubTextAgent("""{"verified":false}"""),
+            ToolsAgent: StubTextAgent("not used"));
+
+        var orchestrator = new RagOrchestrator(
+            mockSearch.Object,
+            mockEmbedding.Object,
+            agents,
+            new InMemoryConversationStore(new MemoryCache(new MemoryCacheOptions())));
+
+        var result = await orchestrator.AskAsync("What is our PTO policy?", "u1", "HR");
+
+        result.Answer.Should().Be("I don't have that in the HR policy documents.");
+        result.Sources.Should().BeEmpty();
+        result.ConversationId.Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task Ask_SkipsRouterAndPrefixesLastQuestion_OnConversationFollowUp()
+    {
+        var mockSearch = new Mock<ISearchService>();
+        mockSearch
+            .Setup(s => s.SearchAsync(It.IsAny<float[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new SearchChunk("1", "PTO accrues at 1.25 days per month.", "pto-policy.docx", "Accrual") });
+
+        var capturedSearchTexts = new List<string>();
+        var mockEmbedding = new Mock<IEmbeddingService>();
+        mockEmbedding
+            .Setup(e => e.GenerateEmbeddingAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback<string, CancellationToken>((text, _) => capturedSearchTexts.Add(text))
+            .ReturnsAsync([0.1f, 0.2f, 0.3f]);
+
+        var mockRouter = new Mock<IChatClient>();
+        mockRouter
+            .Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, "POLICY")));
+
+        var mockAnswer = new Mock<IChatClient>();
+        mockAnswer
+            .Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"answer":"Answer text","usedChunkIndices":[0]}""")));
+
+        var agents = new HrAgentSet(
+            Router: mockRouter.Object.AsAIAgent(),
+            Answer: mockAnswer.Object.AsAIAgent(instructions: RagOrchestrator.AgentInstructions),
+            Verifier: StubTextAgent("""{"verified":true}"""),
+            ToolsAgent: StubTextAgent("not used"));
+
+        var orchestrator = new RagOrchestrator(
+            mockSearch.Object,
+            mockEmbedding.Object,
+            agents,
+            new InMemoryConversationStore(new MemoryCache(new MemoryCacheOptions())));
+
+        var firstResult = await orchestrator.AskAsync("What is our PTO policy?", "u1", "HR");
+        var followUpResult = await orchestrator.AskAsync("What about managers?", "u1", "HR", firstResult.ConversationId);
+
+        followUpResult.ConversationId.Should().Be(firstResult.ConversationId);
+        mockRouter.Verify(
+            c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()),
+            Times.Once); // called only on the first turn, skipped on the follow-up
+        capturedSearchTexts.Should().Equal("What is our PTO policy?", "What is our PTO policy? What about managers?");
+    }
+
+    [Fact]
+    public async Task Ask_PassesUserIdAndDepartmentInAdditionalProperties_ToUsageLoggingChatClient()
+    {
+        var mockSearch = new Mock<ISearchService>();
+        mockSearch
+            .Setup(s => s.SearchAsync(It.IsAny<float[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new SearchChunk("1", "PTO accrues at 1.25 days per month.", "pto-policy.docx", "Accrual") });
+
+        var mockEmbedding = new Mock<IEmbeddingService>();
+        mockEmbedding
+            .Setup(e => e.GenerateEmbeddingAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([0.1f, 0.2f, 0.3f]);
+
+        ChatOptions? capturedOptions = null;
+        var mockInnerAnswer = new Mock<IChatClient>();
+        mockInnerAnswer
+            .Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<ChatMessage>, ChatOptions?, CancellationToken>((_, opts, _) => capturedOptions = opts)
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"answer":"Answer text","usedChunkIndices":[0]}""")));
+
+        var mockLogger = new Mock<ILogger<UsageLoggingChatClient>>();
+        var usageLoggingClient = new UsageLoggingChatClient(mockInnerAnswer.Object, mockLogger.Object);
+
+        var agents = new HrAgentSet(
+            Router: StubTextAgent("POLICY"),
+            Answer: usageLoggingClient.AsAIAgent(instructions: RagOrchestrator.AgentInstructions),
+            Verifier: StubTextAgent("""{"verified":true}"""),
+            ToolsAgent: StubTextAgent("not used"));
+
+        var orchestrator = new RagOrchestrator(
+            mockSearch.Object,
+            mockEmbedding.Object,
+            agents,
+            new InMemoryConversationStore(new MemoryCache(new MemoryCacheOptions())));
+
+        await orchestrator.AskAsync("What is our PTO policy?", "user-123", "Finance");
+
+        capturedOptions.Should().NotBeNull();
+        capturedOptions!.AdditionalProperties.Should().ContainKey("userId").WhoseValue.Should().Be("user-123");
+        capturedOptions.AdditionalProperties.Should().ContainKey("department").WhoseValue.Should().Be("Finance");
+        mockLogger.Verify(
+            l => l.Log(
+                LogLevel.Information,
+                It.IsAny<EventId>(),
+                It.Is<It.IsAnyType>((v, _) => v.ToString()!.Contains("user-123") && v.ToString()!.Contains("Finance")),
+                null,
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once);
     }
 
     private static RagOrchestrator BuildOrchestrator(
